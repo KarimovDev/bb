@@ -1,5 +1,5 @@
 // oxlint-disable-next-line no-restricted-imports
-import { renameSync } from "node:fs";
+import { existsSync, renameSync } from "node:fs";
 import { createFileStreamResponse } from "../files/file-stream-response.js";
 import { createLocalFileSource } from "../files/local-file-source.js";
 import {
@@ -10,6 +10,7 @@ import {
   recordProjectAttachment,
   attachmentUnavailable,
   type DbConnection,
+  type DbQueryConnection,
   type ProjectAttachmentRow,
 } from "@bb/db";
 import {
@@ -54,9 +55,24 @@ function sanitizeFilename(name: string): string {
   return base.length > 0 ? base : "attachment";
 }
 
-function buildStoredFilename(originalName: string): string {
+function allocateStoredFilename(
+  db: DbQueryConnection,
+  projectId: string,
+  directory: string,
+  originalName: string,
+): string {
+  const filename = sanitizeFilename(originalName);
   const suffix = `-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  return filenameWithSuffix(sanitizeFilename(originalName), suffix);
+  let candidate = filenameWithSuffix(filename, suffix);
+  for (
+    let attempt = 2;
+    getProjectAttachment(db, projectId, candidate) ||
+    existsSync(join(directory, candidate));
+    attempt += 1
+  ) {
+    candidate = filenameWithSuffix(filename, `${suffix}-${attempt}`);
+  }
+  return candidate;
 }
 
 function projectAttachmentDir(dataDir: string, projectId: string): string {
@@ -292,17 +308,11 @@ export async function storeAttachment(
   const dir = projectAttachmentDir(dataDir, projectId);
   await mkdir(dir, { recursive: true });
 
-  const storedName = buildStoredFilename(file.name);
-  const bytes = Buffer.from(await file.arrayBuffer());
-  await writeInventoriedAttachment(
-    db,
-    dataDir,
-    projectId,
-    storedName,
-    bytes,
-    file.name,
-    file.type || null,
-  );
+  const storedName = await writeInventoriedAttachment(db, dataDir, projectId, {
+    content: Buffer.from(await file.arrayBuffer()),
+    originalName: file.name,
+    mimeType: file.type || null,
+  });
 
   return {
     type: isImage ? "localImage" : "localFile",
@@ -399,15 +409,12 @@ export async function copyProjectAttachments(
     });
   }
   for (const { path, content, originalName, mimeType } of attachments) {
-    await writeInventoriedAttachment(
-      db,
-      dataDir,
-      targetProjectId,
-      path,
+    await writeInventoriedAttachment(db, dataDir, targetProjectId, {
+      storedPath: path,
       content,
       originalName,
       mimeType,
-    );
+    });
   }
 }
 
@@ -440,45 +447,55 @@ export async function restoreProjectAttachment(
     storedPath: string;
   },
 ): Promise<void> {
-  await writeInventoriedAttachment(
-    db,
-    dataDir,
-    projectId,
-    attachment.storedPath,
-    attachment.content,
-    attachment.originalName,
-    attachment.mimeType,
-  );
+  await writeInventoriedAttachment(db, dataDir, projectId, attachment);
 }
 
 async function writeInventoriedAttachment(
   db: DbConnection,
   dataDir: string,
   projectId: string,
-  storedPath: string,
-  content: Buffer,
-  originalName: string,
-  mimeType: string | null,
-): Promise<void> {
-  const existing = getProjectAttachment(db, projectId, storedPath);
-  if (existing) {
-    await ensureAttachmentReferenceExists(db, dataDir, projectId, storedPath);
-    return;
-  }
-  const outputPath = resolveAttachmentPath(
-    projectAttachmentDir(dataDir, projectId),
-    storedPath,
-  );
-  const now = Date.now();
-  const row = recordProjectAttachment(db, {
-    projectId,
-    storedPath,
+  attachment: {
+    content: Buffer;
+    mimeType: string | null;
+    originalName: string;
+    storedPath?: string;
+  },
+): Promise<string> {
+  const {
+    content,
     originalName,
     mimeType,
-    sizeBytes: content.length,
-    createdAt: now,
-    readyAt: null,
-  });
+    storedPath: requestedPath,
+  } = attachment;
+  const directory = projectAttachmentDir(dataDir, projectId);
+  const { storedPath, outputPath, row } = db.transaction(
+    (tx) => {
+      const storedPath =
+        requestedPath ??
+        allocateStoredFilename(tx, projectId, directory, originalName);
+      if (
+        requestedPath !== undefined &&
+        getProjectAttachment(tx, projectId, storedPath)
+      )
+        return { storedPath };
+      const outputPath = resolveAttachmentPath(directory, storedPath);
+      const row = recordProjectAttachment(tx, {
+        projectId,
+        storedPath,
+        originalName,
+        mimeType,
+        sizeBytes: content.length,
+        createdAt: Date.now(),
+        readyAt: null,
+      });
+      return { storedPath, outputPath, row };
+    },
+    { behavior: "immediate" },
+  );
+  if (!row) {
+    await ensureAttachmentReferenceExists(db, dataDir, projectId, storedPath);
+    return storedPath;
+  }
   const pendingPath = pendingAttachmentPath(dataDir, projectId, row.id);
   try {
     await mkdir(dirname(pendingPath), { recursive: true });
@@ -510,6 +527,7 @@ async function writeInventoriedAttachment(
     });
     throw error;
   }
+  return storedPath;
 }
 
 async function* walkFiles(root: string, prefix = ""): AsyncGenerator<string> {

@@ -4,7 +4,7 @@ import { createMigratedConnection } from "@bb/db/testing";
 import { makeTempDir } from "@bb/test-helpers";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   copyProjectAttachments,
   readAttachment,
@@ -63,6 +63,43 @@ describe("project attachments", () => {
       "image-uploaded.png",
     );
     expect(copied.content.toString("utf8")).toBe("image bytes");
+  });
+
+  it("stores distinct uploads when long names produce identical storage candidates", async () => {
+    const dataDir = await makeTempDir();
+    const prefix = "a".repeat(239);
+    const files = [
+      new File(["first"], `${prefix}1.pdf`),
+      new File(["other"], `${prefix}2.pdf`),
+      new File(["third"], `${prefix}3.pdf`),
+    ] as const;
+    const dateNow = vi.spyOn(Date, "now").mockReturnValue(1_900_000_000_000);
+    const random = vi.spyOn(Math, "random").mockReturnValue(0.1234567);
+    try {
+      const upload = (file: File) =>
+        storeAttachment(db, dataDir, "proj_test", file);
+      const first = await upload(files[0]);
+      const later = await Promise.all([upload(files[1]), upload(files[2])]);
+      const uploaded = [first, ...later];
+      expect(new Set(uploaded.map(({ path }) => path)).size).toBe(3);
+      expect(uploaded.map(({ name }) => name)).toEqual(
+        files.map(({ name }) => name),
+      );
+      for (const { path } of uploaded) {
+        expect(Buffer.byteLength(path)).toBeLessThanOrEqual(255);
+      }
+      const contents = await Promise.all(
+        uploaded.map(({ path }) => readAttachment(dataDir, "proj_test", path)),
+      );
+      expect(contents.map(({ content }) => content.toString("utf8"))).toEqual([
+        "first",
+        "other",
+        "third",
+      ]);
+    } finally {
+      random.mockRestore();
+      dateNow.mockRestore();
+    }
   });
 
   it("keeps the uploaded name and image type when copying across projects", async () => {
